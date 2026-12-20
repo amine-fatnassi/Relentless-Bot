@@ -1,0 +1,6 @@
+/target/
+/data/
+token.txt
+.env
+# Where CMake is on one PC
+/.cargo/

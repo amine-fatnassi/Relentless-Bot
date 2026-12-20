@@ -5,7 +5,7 @@ use serenity::all::*;
 use songbird::{tracks::TrackHandle, Songbird};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 const QUEUE_LIMIT: usize = 500;
@@ -13,6 +13,8 @@ const QUEUE_LIMIT: usize = 500;
 const ALONE: Duration = Duration::from_secs(60);
 /// Never repeats, so what's left of a stopped session can't touch the next one.
 static TURNS: AtomicU64 = AtomicU64::new(1);
+/// The bot's name and picture, as Discord has them: shown on everything it says.
+static ME: OnceLock<(String, String)> = OnceLock::new();
 
 #[derive(Default)]
 struct Room {
@@ -26,29 +28,35 @@ struct Room {
 }
 
 struct Bot {
-    engine: Engine,
+    engine: Arc<Engine>,
     voice: Arc<Songbird>,
     rooms: Mutex<HashMap<GuildId, Room>>,
+}
+
+/// A command, typed as /name or !name.
+struct Order {
+    guild: GuildId,
+    user: UserId,
+    text: ChannelId,
+    name: String,
+    /// What came after the name.
+    words: String,
 }
 
 /// The gateway's handler. `Bot` is shared with the tasks that outlive a single event.
 struct Handler(Arc<Bot>);
 
 pub async fn run(token: &str, engine: Engine) -> Result<(), String> {
-    let voice = Songbird::serenity();
-    let bot = Arc::new(Bot { engine, voice: voice.clone(), rooms: Default::default() });
-    let mut client = Client::builder(token, GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES)
-        .event_handler(Handler(bot))
-        .voice_manager_arc(voice)
-        .await
-        .map_err(|e| format!("Couldn't reach Discord: {e}"))?;
-    let shards = client.shard_manager.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            shards.shutdown_all().await;
+    let engine = Arc::new(engine);
+    let basic = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
+    match connect(token, engine.clone(), basic | GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT).await {
+        Err(serenity::Error::Gateway(GatewayError::DisallowedGatewayIntents)) => {
+            println!("! commands are off, / commands work. To turn them on: Developer Portal > Bot > Message Content Intent, then start me again.");
+            connect(token, engine, basic).await
         }
-    });
-    client.start().await.map_err(|e| match &e {
+        other => other,
+    }
+    .map_err(|e| match &e {
         serenity::Error::Http(h) if h.status_code() == Some(StatusCode::UNAUTHORIZED) => {
             "Discord refused the token. Copy it again from the Developer Portal (Bot > Reset Token).".into()
         }
@@ -56,9 +64,37 @@ pub async fn run(token: &str, engine: Engine) -> Result<(), String> {
     })
 }
 
+/// Runs until it's stopped.
+async fn connect(token: &str, engine: Arc<Engine>, intents: GatewayIntents) -> serenity::Result<()> {
+    let voice = Songbird::serenity();
+    let bot = Arc::new(Bot { engine, voice: voice.clone(), rooms: Default::default() });
+    let mut client = Client::builder(token, intents)
+        .event_handler(Handler(bot))
+        .voice_manager_arc(voice)
+        .await?;
+    let shards = client.shard_manager.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            shards.shutdown_all().await;
+        }
+    });
+    client.start().await
+}
+
+/// "!play some song" as ("play", "some song"). None for anything that isn't one of our commands: other bots use ! too.
+fn typed(message: &str) -> Option<(String, String)> {
+    let rest = message.strip_prefix('!')?;
+    let (name, words) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let name = name.to_lowercase();
+    // <link> is how people stop Discord from previewing it.
+    let words = words.trim().trim_start_matches('<').trim_end_matches('>');
+    ["play", "skip", "pause", "queue", "stop"].contains(&name.as_str()).then(|| (name, words.to_string()))
+}
+
 fn commands() -> Vec<CreateCommand> {
     let song = CreateCommandOption::new(CommandOptionType::String, "song", "A song name, or a YouTube song or playlist link")
         .required(true)
+        .set_autocomplete(true)
         .max_length(300);
     vec![
         CreateCommand::new("play").description("Play a song, or add it to the queue").add_option(song),
@@ -95,10 +131,26 @@ fn line(song: &Song) -> String {
     out
 }
 
+/// A suggestion under /play. Picking it sends the song's link, so exactly that song plays.
+fn choice(song: &Song) -> AutocompleteChoice {
+    let parts = [song.title.clone(), artists(song), length(song.duration_sec)];
+    let name = parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    AutocompleteChoice::new(name.chars().take(100).collect::<String>(), format!("https://music.youtube.com/watch?v={}", song.id))
+}
+
+/// A heading with the bot's picture beside it.
+fn signed(heading: &str) -> CreateEmbedAuthor {
+    let author = CreateEmbedAuthor::new(heading);
+    match ME.get() {
+        Some((_, picture)) => author.icon_url(picture),
+        None => author,
+    }
+}
+
 fn card(heading: &str, song: &Song) -> CreateEmbed {
     let about: Vec<String> = [artists(song), length(song.duration_sec)].into_iter().filter(|s| !s.is_empty()).collect();
     let mut embed = CreateEmbed::new()
-        .author(CreateEmbedAuthor::new(heading))
+        .author(signed(heading))
         .title(song.title.chars().take(250).collect::<String>())
         .url(format!("https://music.youtube.com/watch?v={}", song.id))
         .description(about.join(" · "));
@@ -109,7 +161,7 @@ fn card(heading: &str, song: &Song) -> CreateEmbed {
 }
 
 fn note(text: impl Into<String>) -> CreateEmbed {
-    CreateEmbed::new().description(text)
+    CreateEmbed::new().author(signed(ME.get().map_or("Relentless", |(name, _)| name))).description(text)
 }
 
 /// The voice channel someone is in.
@@ -192,9 +244,9 @@ impl Bot {
         let _ = self.voice.remove(guild).await;
     }
 
-    async fn play(self: &Arc<Self>, ctx: &Context, guild: GuildId, command: &CommandInteraction, voice: ChannelId) -> Result<CreateEmbed, String> {
-        let asked = command.data.options.first().and_then(|o| o.value.as_str()).unwrap_or_default();
-        let (mut songs, playlist) = find::songs(&self.engine.ytm, find::read(asked)?).await?;
+    async fn play(self: &Arc<Self>, ctx: &Context, order: &Order, voice: ChannelId) -> Result<CreateEmbed, String> {
+        let guild = order.guild;
+        let (mut songs, playlist) = find::songs(&self.engine.ytm, find::read(&order.words)?).await?;
         if self.voice.get(guild).is_none() || !self.rooms().contains_key(&guild) {
             let call = match self.voice.join(guild, voice).await {
                 Ok(call) => call,
@@ -209,7 +261,7 @@ impl Bot {
         let (turn, waiting) = {
             let mut rooms = self.rooms();
             let room = rooms.entry(guild).or_insert_with(|| Room { turn: TURNS.fetch_add(1, Ordering::Relaxed), ..Room::default() });
-            room.text = command.channel_id;
+            room.text = order.text;
             let space = QUEUE_LIMIT - room.queue.len().min(QUEUE_LIMIT);
             if space == 0 {
                 return Err(format!("The queue is full ({QUEUE_LIMIT} songs)."));
@@ -264,20 +316,19 @@ impl Bot {
         Ok(note(text))
     }
 
-    async fn answer(self: &Arc<Self>, ctx: &Context, command: &CommandInteraction) -> Result<CreateEmbed, String> {
-        let guild = command.guild_id.ok_or("Use me in a server.")?;
-        let name = command.data.name.as_str();
+    async fn answer(self: &Arc<Self>, ctx: &Context, order: &Order) -> Result<CreateEmbed, String> {
+        let (guild, name) = (order.guild, order.name.as_str());
         if name == "queue" {
             return self.queue(guild);
         }
         // Only the people listening decide what plays.
-        let theirs = channel_of(ctx, guild, command.user.id).ok_or("Join a voice channel first.")?;
+        let theirs = channel_of(ctx, guild, order.user).ok_or("Join a voice channel first.")?;
         let mine = channel_of(ctx, guild, ctx.cache.current_user().id);
         if mine.is_some_and(|c| c != theirs) && self.rooms().contains_key(&guild) {
             return Err("I'm playing in another voice channel. Join me there.".into());
         }
         match name {
-            "play" => self.play(ctx, guild, command, theirs).await,
+            "play" => self.play(ctx, order, theirs).await,
             "skip" => self.skip(ctx, guild).await,
             "pause" => self.pause(guild).await,
             "stop" => {
@@ -313,6 +364,7 @@ impl songbird::EventHandler for Ended {
 impl EventHandler for Handler {
     async fn ready(&self, _: Context, me: Ready) {
         let rights = Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS | Permissions::CONNECT | Permissions::SPEAK;
+        let _ = ME.set((me.user.name.clone(), me.user.face()));
         println!("{} is online in {} server(s). Press Ctrl+C to stop it.", me.user.name, me.guilds.len());
         println!(
             "Add it to a server: https://discord.com/oauth2/authorize?client_id={}&scope=bot+applications.commands&permissions={}",
@@ -329,15 +381,47 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        let Interaction::Command(command) = interaction else { return };
+        let command = match interaction {
+            Interaction::Command(command) => command,
+            Interaction::Autocomplete(typing) => {
+                let text = typing.data.autocomplete().map(|o| o.value).unwrap_or_default();
+                // Discord drops an answer that takes more than 3 seconds.
+                let found = tokio::time::timeout(Duration::from_millis(2500), find::suggest(&self.0.engine.ytm, text)).await;
+                let choices = found.unwrap_or_default().iter().map(choice).collect();
+                let answer = CreateInteractionResponse::Autocomplete(CreateAutocompleteResponse::new().set_choices(choices));
+                // Refused when they've typed on since: the next answer is on its way.
+                let _ = typing.create_response(&ctx.http, answer).await;
+                return;
+            }
+            _ => return,
+        };
         // Discord allows 3 seconds for a first answer; finding a song can take longer.
         if let Err(e) = command.defer(&ctx.http).await {
             eprintln!("/{}: {e}", command.data.name);
             return;
         }
-        let embed = self.0.answer(&ctx, &command).await.unwrap_or_else(note);
+        let answer = match command.guild_id {
+            Some(guild) => {
+                let words = command.data.options.first().and_then(|o| o.value.as_str()).unwrap_or_default().to_string();
+                let order = Order { guild, user: command.user.id, text: command.channel_id, name: command.data.name.clone(), words };
+                self.0.answer(&ctx, &order).await
+            }
+            None => Err("Use me in a server.".into()),
+        };
+        let embed = answer.unwrap_or_else(note);
         if let Err(e) = command.edit_response(&ctx.http, EditInteractionResponse::new().embed(embed)).await {
             eprintln!("/{}: {e}", command.data.name);
+        }
+    }
+
+    async fn message(&self, ctx: Context, message: Message) {
+        let Some(guild) = message.guild_id.filter(|_| !message.author.bot) else { return };
+        let Some((name, words)) = typed(&message.content) else { return };
+        let _ = message.channel_id.broadcast_typing(&ctx.http).await;
+        let order = Order { guild, user: message.author.id, text: message.channel_id, name, words };
+        let embed = self.0.answer(&ctx, &order).await.unwrap_or_else(note);
+        if let Err(e) = message.channel_id.send_message(&ctx.http, CreateMessage::new().embed(embed)).await {
+            eprintln!("!{}: {e}", order.name);
         }
     }
 
@@ -364,6 +448,25 @@ impl EventHandler for Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggestions_fit_discord() {
+        let song = Song { id: "dQw4w9WgXcQ".into(), title: "é".repeat(150), ..Song::default() };
+        let sent = serde_json::to_value(choice(&song)).unwrap();
+        assert_eq!(sent["name"].as_str().unwrap().chars().count(), 100);
+        assert_eq!(find::read(sent["value"].as_str().unwrap()), Ok(find::Ask::Song("dQw4w9WgXcQ".into())));
+    }
+
+    #[test]
+    fn reads_typed_commands() {
+        let is = |name: &str, words: &str| Some((name.to_string(), words.to_string()));
+        assert_eq!(typed("!play  daft punk one more time "), is("play", "daft punk one more time"));
+        assert_eq!(typed("!Play <https://youtu.be/dQw4w9WgXcQ>"), is("play", "https://youtu.be/dQw4w9WgXcQ"));
+        assert_eq!(typed("!skip"), is("skip", ""));
+        for other in ["play x", "! play x", "!ban x", "!", "!!", "wow!skip", ""] {
+            assert_eq!(typed(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn writes_songs() {

@@ -25,17 +25,18 @@ Type a song name or paste a YouTube link. It joins your voice channel and plays.
 
 | Command | What it does |
 |---|---|
-| `/play` | Plays a song, or adds it to the queue. Takes a song name, or a YouTube or YouTube Music link to a song, album or playlist |
+| `/play` | Plays a song, or adds it to the queue. Suggests songs as you type. Takes a song name, or a YouTube or YouTube Music link to a song, album or playlist |
 | `/skip` | Skips to the next song |
 | `/pause` | Pauses; use it again to carry on |
 | `/queue` | Shows what's playing and the next 10 songs |
 | `/stop` | Clears the queue and leaves |
 
+- `!play`, `!skip` and the rest work too, once *Message Content Intent* is on (see below). Suggestions are for `/play` only.
 - Each server has its own queue, up to 500 songs.
 - The next song is fetched while the current one plays.
 - Only people in the bot's voice channel can control it.
 - It leaves about a minute after the last listener does.
-- It runs signed out: no Google account, and no reading of chat messages.
+- It runs signed out: no Google account. With `!` commands on, it looks at messages only to spot those commands, and keeps none.
 
 <br>
 
@@ -63,13 +64,16 @@ The first build takes several minutes.
 1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and choose **New Application**.
 2. Under **Installation**, set *Install Link* to **None**. Under **Bot**, turn **Public Bot** off, so only you can add it.
 3. Under **Bot**, choose **Reset Token** and copy it. Save it, alone, in a file named `token.txt` in the `relentless-bot` folder.
-4. Run `start.cmd`. It prints an **Add it to a server** link: open it and pick your server.
-5. Join a voice channel and type `/play`.
+4. For `!` commands, turn on **Message Content Intent** under **Bot**. Without it, only `/` commands work.
+5. Upload `bot-icon.png` as the **App Icon** under **General Information** and as the **Icon** under **Bot**.
+   Discord shows it beside the commands and on the bot's replies.
+6. Run `start.cmd`. It prints an **Add it to a server** link: open it and pick your server.
+7. Join a voice channel and type `/play`.
 
 > [!WARNING]
 > Anyone with the token controls your bot. `token.txt` is ignored by git; never share it. If it leaks, reset it in the portal.
 
-The token can also come from the `DISCORD_TOKEN` environment variable. No privileged intents are needed.
+The token can also come from the `DISCORD_TOKEN` environment variable.
 
 <br>
 

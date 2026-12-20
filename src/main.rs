@@ -87,6 +87,25 @@ mod tests {
     use super::*;
     use songbird::input::codecs::{get_codec_registry, get_probe};
 
+    /// Needs the network. Half-typed text, and fast enough for Discord.
+    #[tokio::test]
+    #[ignore]
+    async fn live_suggestions() {
+        let dir = std::env::temp_dir().join(format!("relentless-bot-suggest-{}", std::process::id()));
+        let engine = Engine::open(dir.clone()).unwrap();
+        for text in ["never gon", "villain k/d", "da", "sayeb el la3"] {
+            let started = std::time::Instant::now();
+            let songs = find::suggest(&engine.ytm, text).await;
+            println!("{text:?} in {:?}", started.elapsed());
+            for s in songs.iter().take(4) {
+                println!("   {} / {}", s.title, s.artists.first().map_or("", |a| &a.name));
+            }
+            assert!(!songs.is_empty());
+        }
+        assert!(find::suggest(&engine.ytm, "https://youtu.be/dQw4w9WgXcQ").await.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Needs the network. An album's share link is a playlist link.
     #[tokio::test]
     #[ignore]

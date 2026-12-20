@@ -65,6 +65,21 @@ pub async fn songs(ytm: &YtMusic, ask: Ask) -> Result<(Vec<Song>, Option<String>
     }
 }
 
+/// Songs to offer while someone is still typing: the best matches first, then more songs.
+pub async fn suggest(ytm: &YtMusic, text: &str) -> Vec<Song> {
+    let Ok(Ask::Search(text)) = read(text) else { return vec![] };
+    let (best, songs) = tokio::join!(ytm.search(&text, ""), ytm.search(&text, "songs"));
+    let mut seen = std::collections::HashSet::new();
+    [best, songs]
+        .into_iter()
+        .flatten()
+        .flat_map(|page| page.items)
+        .filter_map(|item| item.song)
+        .filter(|song| seen.insert(song.id.clone()))
+        .take(10)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
